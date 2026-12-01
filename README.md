@@ -40,6 +40,34 @@ On wide screens the history button shows or hides a side panel; on phones it ope
 - Uses the browser's built-in speech tools (Chrome, Edge, Safari). Firefox can't listen, so the mic buttons are hidden there.
 - Microphone access needs HTTPS. `localhost` and Vercel both count.
 
+## Changing the waiting times
+
+Open **`lib/timeouts.ts`**. It holds every waiting-time number in one place, with plain-English notes:
+
+- `backupAfterMs`: how long KenBot waits for the main answer before also asking a backup at the same time.
+  The main request keeps going, and whichever answers first is used.
+- `giveUpMs`: the longest it waits for any answer before saying "that's taking longer than usual".
+- `browserStallMs`: how long the page waits with nothing arriving.
+
+Change a number, save, and restart `npm run dev` (or redeploy). You can also set `GEMINI_BACKUP_AFTER_MS` and
+`GEMINI_GIVE_UP_MS` in `.env`. On Vercel keep `giveUpMs` under 60 seconds (the `maxDuration` at the top of
+`app/api/chat/route.ts`).
+
+## If chat says "I've used up my thinking allowance" (error 429)
+
+That message means Google refused the request because your Gemini API project has no allowance left for the model.
+It is not a KenBot bug. Check **https://aistudio.google.com/usage** (rate limits tab): it shows which model ran out and
+whether the project is on the free tier. Then do one of these:
+
+1. Enable billing for the project (paid tier limits are far higher).
+2. Set `GEMINI_MODEL` to a model that still has quota left (Flash-Lite models usually have bigger free limits).
+3. Create a new API key in a new project, and **revoke any key that was ever in public code**. If usage looks high
+   when you weren't using the app, someone else may be using your key.
+4. Wait for the daily reset.
+
+KenBot already tries the fallback model automatically (`GEMINI_FALLBACK_MODEL`) and drops web search if that is what ran out.
+The server log prints Google's full explanation, and `/api/health?probe=all` tests both models.
+
 ## Live internet access
 
 KenBot can search the web through Gemini's Google Search grounding, so answers about recent events are current.

@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import { GEMINI_API_BASE, geminiModel, maxTokens, thinkingLevel } from "@/lib/gemini";
+import { GEMINI_API_BASE, fallbackModel, geminiModel, maxTokens, parseGoogleError, thinkingLevel } from "@/lib/gemini";
 import { createEventReader } from "@/lib/sse";
 import { buildTtsRequest, extractAudio, ttsConfig } from "@/lib/tts/server";
 
@@ -28,6 +28,14 @@ async function timed(run: () => Promise<Omit<Probe, "ms">>): Promise<Probe> {
 }
 
 function describeError(text: string, status: number): string {
+  if (status === 429) {
+    const info = parseGoogleError(text);
+    return (
+      `429: ${info.message.slice(0, 200)}` +
+      (info.metric ? ` [quota: ${info.metric}]` : "") +
+      " -> No allowance left for this model. Check https://aistudio.google.com/usage, enable billing, or use a model with quota left."
+    );
+  }
   try {
     const message = (JSON.parse(text) as { error?: { message?: string } }).error?.message;
     if (message) return `${status}: ${message}`.slice(0, 240);
@@ -50,6 +58,7 @@ export async function GET(req: NextRequest) {
     settings: {
       geminiKeyPresent: !!apiKey,
       model,
+      fallbackModel: fallbackModel(model) ?? "off",
       thinkingVoice: thinkingLevel(model, true) ?? "model default",
       thinkingText: thinkingLevel(model, false) ?? "model default",
       webSearch: (process.env.WEB_SEARCH ?? "on").toLowerCase() !== "off",
@@ -94,6 +103,58 @@ export async function GET(req: NextRequest) {
       });
       const text = await res.text();
       return { ok: res.ok, status: res.status, note: res.ok ? "Gemini answered" : redact(describeError(text, res.status)) };
+    });
+  }
+
+  // What a chat message really waits for: the time until the first words stream back.
+  const firstWords = (withSearch: boolean) =>
+    timed(async () => {
+      const level = thinkingLevel(model, true);
+      const res = await fetch(`${GEMINI_API_BASE}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`, {
+        method: "POST",
+        headers,
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text: withSearch ? "What is today's date? One short sentence." : "Say hello in five words." }] }],
+          ...(withSearch ? { tools: [{ google_search: {} }] } : {}),
+          generationConfig: { maxOutputTokens: 200, ...(level ? { thinkingConfig: { thinkingLevel: level } } : {}) },
+        }),
+      });
+      if (!res.ok || !res.body) return { ok: false, status: res.status, note: redact(describeError(await res.text(), res.status)) };
+      const reader = createEventReader(res.body);
+      for (;;) {
+        const payload = await reader.next();
+        if (payload === null) return { ok: false, status: res.status, note: "The stream ended without any text" };
+        try {
+          const parts = (JSON.parse(payload) as { candidates?: { content?: { parts?: { text?: string }[] } }[] }).candidates?.[0]?.content?.parts;
+          if (parts?.some((p) => p.text)) {
+            reader.cancel();
+            return { ok: true, status: res.status, note: "ms = time until the first words arrived" };
+          }
+        } catch {
+          // keep reading
+        }
+      }
+    });
+  if (apiKey && (all || wanted === "stream")) {
+    probes.firstWords = await firstWords(false);
+    probes.firstWordsWithSearch = await firstWords(true);
+  }
+
+  const fallback = fallbackModel(model);
+  if (apiKey && fallback && (all || wanted === "gemini")) {
+    probes.fallbackModel = await timed(async () => {
+      const res = await fetch(`${GEMINI_API_BASE}/models/${encodeURIComponent(fallback)}:generateContent`, {
+        method: "POST",
+        headers,
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text: "Reply with the single word: ok" }] }],
+          generationConfig: { maxOutputTokens: 64 },
+        }),
+      });
+      const text = await res.text();
+      return { ok: res.ok, status: res.status, note: res.ok ? `Fallback model ${fallback} answered` : redact(describeError(text, res.status)) };
     });
   }
 

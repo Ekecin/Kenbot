@@ -5,8 +5,9 @@ import { buildTrailer, extractGrounding } from "@/lib/grounding";
 import { allow } from "@/lib/rateLimit";
 import { anySignal } from "@/lib/signals";
 import { createEventReader } from "@/lib/sse";
-import { GEMINI_API_BASE, geminiModel, intEnv, maxTokens, thinkingLevel } from "@/lib/gemini";
+import { GEMINI_API_BASE, fallbackModel, geminiModel, intEnv, maxTokens, parseGoogleError, thinkingLevel } from "@/lib/gemini";
 import { createClient } from "@/lib/supabase/server";
+import { TIMING } from "@/lib/timeouts";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -103,6 +104,9 @@ function todayLine(timeZone: unknown): string {
 const SEARCH_RETRY_AFTER_MS = 30 * 60 * 1000;
 let searchRejectedUntil = 0;
 const thinkingRejected = new Set<string>();
+// When the main model runs out of quota but the fallback works, go straight to the fallback for a while
+// instead of waiting for a refusal on every message.
+let primaryCooldownUntil = 0;
 
 function searchWanted(userId: string | null, ip: string): boolean {
   if ((process.env.WEB_SEARCH ?? "on").toLowerCase() === "off") return false;
@@ -132,6 +136,7 @@ async function requestGemini(args: {
   let thinking = !!level && !thinkingRejected.has(`${args.model}:${level}`);
   let search = args.useSearch;
   let retriedServerError = false;
+  let triedWithoutSearch = false;
 
   const build = () =>
     JSON.stringify({
@@ -182,6 +187,19 @@ async function requestGemini(args: {
         continue;
       }
       return { res: new Response(text, { status: res.status }), searchUsed: false };
+    }
+
+    if (res.status === 429) {
+      const text = await res.text().catch(() => "");
+      if (search && !triedWithoutSearch) {
+        // Search is billed separately and free plans have no search allowance, so a quota error with
+        // search switched on may only mean "search isn't included". Try once without it.
+        triedWithoutSearch = true;
+        search = false;
+        searchRejectedUntil = Date.now() + (/ground|search/i.test(text) ? SEARCH_RETRY_AFTER_MS : 2 * 60 * 1000);
+        continue;
+      }
+      return { res: new Response(text, { status: 429 }), searchUsed: false };
     }
 
     if ((res.status === 500 || res.status === 503) && !retriedServerError) {
@@ -264,13 +282,15 @@ async function handle(req: NextRequest): Promise<Response> {
   const useSearch = searchWanted(userId, ip);
 
   // Personalise from the sign-in token (no database query) and tell the model when "now" is.
-  let system = SYSTEM_PROMPT;
-  if (identity.name) {
-    system += `\n\nThe person you're talking with is called ${identity.name}. Use their name now and then, naturally, but not in every reply.`;
-  }
-  if (useSearch) system += SEARCH_PROMPT;
-  if (voice) system += VOICE_PROMPT;
-  system += todayLine((body as { tz?: unknown }).tz);
+  const buildSystem = (withSearch: boolean) => {
+    let text = SYSTEM_PROMPT;
+    if (identity.name) {
+      text += `\n\nThe person you're talking with is called ${identity.name}. Use their name now and then, naturally, but not in every reply.`;
+    }
+    if (withSearch) text += SEARCH_PROMPT;
+    if (voice) text += VOICE_PROMPT;
+    return text + todayLine((body as { tz?: unknown }).tz);
+  };
 
   // Members: save the message in the background while the model starts working.
   let convId: string | null = null;
@@ -281,48 +301,182 @@ async function handle(req: NextRequest): Promise<Response> {
     persisted = persistUserTurn(supabase, userId, convId, lastUserText);
   }
 
-  const model = geminiModel();
-  const url = `${GEMINI_API_BASE}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
-
-  // Fail fast instead of hanging: if Gemini hasn't started answering in time, say so clearly.
-  const headerTimeoutMs = intEnv("GEMINI_HEADER_TIMEOUT_MS", 25_000);
-  const headerTimer = new AbortController();
-  const headerTimeout = setTimeout(() => headerTimer.abort(), headerTimeoutMs);
-  const signal = anySignal([req.signal, headerTimer.signal, AbortSignal.timeout(90_000)]);
+  const primary = geminiModel();
+  const fallback = fallbackModel(primary);
+  const urlFor = (m: string) => `${GEMINI_API_BASE}/models/${encodeURIComponent(m)}:streamGenerateContent?alt=sse`;
   const prepMs = performance.now() - t0;
+  const contents = turns.map((t) => ({ role: t.role, parts: [{ text: t.text }] }));
+
+  // How KenBot stays fast without throwing away slow-but-working answers:
+  //   - The main model is asked first (with web search, if wanted) and is never cancelled just for being slow.
+  //   - If it has not started answering after `backupAfterMs`, a backup is asked AT THE SAME TIME:
+  //     first the main model without web search (search is usually the slow part), then the backup model.
+  //   - Whichever starts answering first wins and the others are cancelled.
+  //   - If an attempt fails outright (quota, server error), the next one starts immediately.
+  //   - After `giveUpMs` with no answer at all, the person gets a clear "taking longer than usual" message.
+  const backupAfterMs = intEnv("GEMINI_BACKUP_AFTER_MS", voice ? TIMING.backupAfterMs.voice : TIMING.backupAfterMs.text);
+  const giveUpMs = intEnv("GEMINI_GIVE_UP_MS", TIMING.giveUpMs);
+  const startModel = fallback && Date.now() < primaryCooldownUntil ? fallback : primary;
+  const stages: { model: string; search: boolean }[] = [{ model: startModel, search: useSearch }];
+  if (useSearch) stages.push({ model: startModel, search: false });
+  if (fallback && startModel !== fallback) stages.push({ model: fallback, search: false });
+
+  let nextStage = 0;
+  const running = new Map<number, AbortController>();
+  let won: { res: Response; searchUsed: boolean; model: string; index: number; slowStages: number[] } | null = null;
+  let lastError: { status: number; text: string } | null = null;
+  let networkError: unknown = null;
+  let quotaText: string | null = null; // the main model's quota error, kept to explain things if everything fails
+  let cooldownMs = 0;
+  const skipModels = new Set<string>(); // models that are out of quota (or don't exist): no point asking again
+  let timedOut = false;
+  let finished = false;
+  let hedgeTimer: ReturnType<typeof setTimeout> | null = null;
+  let giveUpTimer: ReturnType<typeof setTimeout> | null = null;
+  let resolveDone: () => void = () => {};
+  const done = new Promise<void>((resolve) => {
+    resolveDone = resolve;
+  });
+
+  const finishNow = () => {
+    if (finished) return;
+    finished = true;
+    if (hedgeTimer) clearTimeout(hedgeTimer);
+    if (giveUpTimer) clearTimeout(giveUpTimer);
+    for (const controller of running.values()) controller.abort(); // cancel whatever lost the race
+    running.clear();
+    resolveDone();
+  };
+
+  const scheduleHedge = () => {
+    if (hedgeTimer) clearTimeout(hedgeTimer);
+    hedgeTimer = null;
+    if (!finished && nextStage < stages.length) {
+      hedgeTimer = setTimeout(() => {
+        if (!finished) launchNext();
+      }, backupAfterMs);
+    }
+  };
+
+  const launchNext = (): boolean => {
+    while (nextStage < stages.length) {
+      const index = nextStage++;
+      const stage = stages[index];
+      if (skipModels.has(stage.model)) continue;
+      startStage(index, stage);
+      scheduleHedge();
+      return true;
+    }
+    return false;
+  };
+
+  const startStage = (index: number, stage: { model: string; search: boolean }) => {
+    const controller = new AbortController();
+    running.set(index, controller);
+    requestGemini({
+      url: urlFor(stage.model),
+      apiKey,
+      system: buildSystem(stage.search),
+      contents,
+      voice,
+      model: stage.model,
+      useSearch: stage.search,
+      signal: anySignal([req.signal, controller.signal, AbortSignal.timeout(90_000)]),
+    }).then(
+      async (result) => {
+        const slowStages = [...running.keys()].filter((i) => i !== index); // still waiting when this one answered
+        running.delete(index);
+        if (finished) {
+          await result.res.body?.cancel().catch(() => {});
+          return;
+        }
+        if (result.res.ok) {
+          won = { res: result.res, searchUsed: result.searchUsed, model: stage.model, index, slowStages };
+          finishNow();
+          return;
+        }
+        const text = await result.res.text().catch(() => "");
+        if (finished) return;
+        if (result.res.status === 429 && fallback && stage.model === primary) {
+          quotaText = text;
+          const info = parseGoogleError(text);
+          console.warn(`[gemini] ${primary} is out of quota (${info.message.slice(0, 160)}). Trying ${fallback}.`);
+          cooldownMs = Math.min(Math.max(info.retryAfter ?? 60, 30), info.exhausted ? 600 : 120) * 1000;
+          skipModels.add(stage.model);
+        } else {
+          lastError = { status: result.res.status, text };
+          if (result.res.status === 429 || result.res.status === 404) skipModels.add(stage.model);
+        }
+        // This attempt failed outright: try the next one now instead of waiting for the timer.
+        if (!launchNext() && running.size === 0) finishNow();
+      },
+      (error) => {
+        running.delete(index);
+        if (finished) return;
+        networkError = error;
+        if (!launchNext() && running.size === 0) finishNow();
+      },
+    );
+  };
+
+  giveUpTimer = setTimeout(() => {
+    timedOut = true;
+    finishNow();
+  }, giveUpMs);
+  req.signal.addEventListener("abort", finishNow, { once: true });
+  launchNext();
+  await done;
 
   let upstream: Response;
   let searchUsed = false;
-  try {
-    const result = await requestGemini({
-      url,
-      apiKey,
-      system,
-      contents: turns.map((t) => ({ role: t.role, parts: [{ text: t.text }] })),
-      voice,
-      model,
-      useSearch,
-      signal,
-    });
-    upstream = result.res;
-    searchUsed = result.searchUsed;
-  } catch (e) {
-    clearTimeout(headerTimeout);
-    await persisted;
-    if (headerTimer.signal.aborted && !req.signal.aborted) {
-      console.error(`Gemini did not respond within ${headerTimeoutMs} ms`);
-      return json("timeout", 504);
+  let model = startModel;
+  if (won) {
+    const winner = won as { res: Response; searchUsed: boolean; model: string; index: number; slowStages: number[] };
+    upstream = winner.res;
+    searchUsed = winner.searchUsed;
+    model = winner.model;
+    // Remember what was slow, so the next messages skip it for a few minutes.
+    if (winner.slowStages.some((i) => stages[i]?.search)) searchRejectedUntil = Date.now() + 5 * 60 * 1000;
+    if (fallback && winner.model === fallback && winner.slowStages.some((i) => stages[i]?.model === primary && !stages[i]?.search)) {
+      primaryCooldownUntil = Date.now() + 5 * 60 * 1000;
     }
-    if (!req.signal.aborted) console.error("Could not reach Gemini:", e);
-    return json("network", 502);
+    if (quotaText !== null && winner.model === fallback) primaryCooldownUntil = Date.now() + cooldownMs;
+  } else {
+    await persisted;
+    if (req.signal.aborted) return json("network", 502);
+    if (quotaText !== null) {
+      upstream = new Response(quotaText, { status: 429 }); // report the main model's quota problem: it's the real one
+    } else if (lastError) {
+      const failure = lastError as { status: number; text: string };
+      upstream = new Response(failure.text, { status: failure.status });
+    } else if (timedOut) {
+      console.error(`Gemini did not start answering within ${giveUpMs} ms (tried: ${stages.map((x) => x.model + (x.search ? "+search" : "")).join(", ")}).`);
+      return json("timeout", 504);
+    } else {
+      console.error("Could not reach Gemini:", networkError);
+      return json("network", 502);
+    }
   }
-  clearTimeout(headerTimeout);
   const headersMs = performance.now() - t0;
 
   if (!upstream.ok || !upstream.body) {
-    console.error("Gemini error", upstream.status, (await upstream.text().catch(() => "")).slice(0, 300));
+    const errorText = await upstream.text().catch(() => "");
     await persisted;
-    if (upstream.status === 429) return json("rate_limited", 429);
+    if (upstream.status === 429) {
+      const info = parseGoogleError(errorText);
+      console.error(
+        `Gemini 429 (model ${model}): ${info.message.slice(0, 500)}` +
+          (info.metric ? ` [quota: ${info.metric}]` : "") +
+          (info.retryAfter ? ` [retry after ${info.retryAfter}s]` : "") +
+          `\n  -> Your Google AI project has no allowance left for this model. Check https://aistudio.google.com/usage ` +
+          `(rate limits tab). Enable billing, wait for the reset, or set GEMINI_MODEL to a model with quota left.`,
+      );
+      return Response.json(
+        { error: info.exhausted ? "quota_exceeded" : "rate_limited", retryAfter: info.retryAfter },
+        { status: 429, headers: info.retryAfter ? { "Retry-After": String(info.retryAfter) } : undefined },
+      );
+    }
+    console.error("Gemini error", upstream.status, errorText.slice(0, 500));
     if (upstream.status === 404) return json("model_not_found", 502);
     if (upstream.status === 500 || upstream.status === 503) return json("overloaded", 502);
     if (upstream.status === 400 || upstream.status === 401 || upstream.status === 403) return json("auth", 502);
@@ -410,6 +564,7 @@ async function handle(req: NextRequest): Promise<Response> {
     "Cache-Control": "no-store, no-transform",
     "X-Accel-Buffering": "no",
     "X-Search": searchUsed ? "on" : "off",
+    "X-Model": model,
     "Server-Timing": `prep;dur=${prepMs.toFixed(0)}, gemini;dur=${headersMs.toFixed(0)}`,
   };
   if (convId) headers["X-Conversation-Id"] = convId;

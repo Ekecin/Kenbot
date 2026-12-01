@@ -16,6 +16,7 @@ import {
 import ReactMarkdown from "react-markdown";
 import { createClient } from "@/lib/supabase/client";
 import { splitReply, type ReplyMeta } from "@/lib/grounding";
+import { TIMING } from "@/lib/timeouts";
 import { perf, type TurnSummary } from "@/lib/perf";
 import {
   cleanForSpeech,
@@ -59,8 +60,13 @@ const isTouch = () =>
 const isDrawer = () =>
   typeof window !== "undefined" && window.matchMedia("(max-width: 899px)").matches;
 
-function friendlyError(code?: string): string {
+function friendlyError(code?: string, extra?: { retryAfter?: number | null; debug?: boolean }): string {
   switch (code) {
+    case "quota_exceeded":
+      return (
+        "I've used up my thinking allowance for now. Please try again a little later. 💜" +
+        (extra?.debug ? " (Developer note: your Gemini quota is exhausted. Check Google AI Studio usage and billing.)" : "")
+      );
     case "missing_key":
     case "auth":
       return "I'm not connected to my AI brain yet. Add a valid GEMINI_API_KEY to your environment variables and restart.";
@@ -79,7 +85,9 @@ function friendlyError(code?: string): string {
     case "timeout":
       return "That's taking longer than usual. Please try again in a moment. I'll be right here. 💜";
     case "rate_limited":
-      return "I'm getting a lot of questions at once! Give me a few seconds, then try again. 💜";
+      return extra?.retryAfter && extra.retryAfter <= 90
+        ? `I'm getting a lot of questions at once! Give me about ${extra.retryAfter} seconds, then try again. 💜`
+        : "I'm getting a lot of questions at once! Give me a few seconds, then try again. 💜";
     default:
       return "I couldn't reach my thinking cap just now. Check your connection and send that again. I'll be right here.";
   }
@@ -414,7 +422,7 @@ export default function Chat({
         patch((m) => ({ ...m, text: snapshot, meta }));
       };
 
-      // Never leave the person waiting forever: give up if nothing arrives for 30 seconds.
+      // Never leave the person waiting forever: give up if nothing arrives for a long while (see lib/timeouts.ts).
       let timedOut = false;
       let stallTimer: ReturnType<typeof setTimeout> | null = null;
       const armStallTimer = () => {
@@ -422,7 +430,7 @@ export default function Chat({
         stallTimer = setTimeout(() => {
           timedOut = true;
           ctrl.abort();
-        }, 30_000);
+        }, TIMING.browserStallMs);
       };
       let timeZone = "";
       try {
@@ -462,12 +470,15 @@ export default function Chat({
 
         if (!res.ok || !res.body) {
           let code: string | undefined;
+          let retryAfter: number | null = null;
           try {
-            code = (await res.json()).error;
+            const body = await res.json();
+            code = body.error;
+            retryAfter = typeof body.retryAfter === "number" ? body.retryAfter : null;
           } catch {}
           // A platform timeout page isn't JSON, so fall back to the HTTP status.
           if (!code) code = res.status === 504 || res.status === 408 ? "timeout" : res.status === 429 ? "rate_limited" : undefined;
-          finalText = friendlyError(code);
+          finalText = friendlyError(code, { retryAfter, debug });
           latest = finalText;
           patch((m) => ({ ...m, text: finalText, error: true }));
           if (res.status === 401) router.replace("/login");
